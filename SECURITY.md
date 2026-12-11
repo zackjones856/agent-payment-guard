@@ -75,7 +75,11 @@ or independent external penetration test.
   Multi-host services require a separately audited transactional database.
 - **Single spending scope**. Each ledger database must correspond to exactly
   one payment account/policy scope. Separate ledgers by tenant and payment
-  account; otherwise caps can be accidentally shared or bypassed.
+  account. The library now enforces the account part: a ledger records the
+  account that first reserves against it (or the `account_id` passed to
+  `SQLiteReplayStore`) and refuses every other account, including after a
+  restart. It cannot detect a ledger file that was deleted or swapped for an
+  empty one, and it does not partition by policy within one account.
 - **No secret lifecycle**. Add KMS/HSM-backed key custody, key rotation and
   revocation, environment separation, incident response and recovery procedures.
 - **No immutable audit trail**. A privileged backend operator with database
