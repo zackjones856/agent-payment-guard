@@ -49,6 +49,8 @@ The fake approval is illustrative; it is **not proof of a human action**.
 | `Payment_guard.py` | Canonical amounts, policy checks, HMAC token issue/verify, in-memory reservation |
 | `durable_store.py` | Atomic SQLite reservation and duplicate suppression (single host) |
 | `payment_boundary.py` | Reference fail-closed provider-call boundary (fake provider in tests) |
+| `reconciliation.py` | Durable provider outcome journal with legal-transition checks |
+| `stripe_test_adapter.py` | Offline Stripe-format webhook signature check, test-mode-only event mapping, PaymentIntent receipt check |
 | `demo.py` | One-command demonstration of accepted, replayed, and substituted payments |
 | `tests/` | Regression, malicious-input, signature-bitflip, replay, concurrency and boundary checks |
 | `SECURITY.md` | Threat model, unsolved risks, deployment blockers |
