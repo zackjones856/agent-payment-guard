@@ -112,6 +112,14 @@ transaction, prove settlement, or prevent bypass from other code paths.**
   reopens replayed requests. It does **not** fetch, verify or act on provider
   events; an external trusted gateway and verified event processing are still
   missing.
+- `stripe_test_adapter.py` (offline, **test mode only**) checks a
+  Stripe-format `Stripe-Signature` header (HMAC-SHA256, 5-minute timestamp
+  tolerance, constant-time compare), refuses any event that is not marked
+  `livemode: false`, and records a small set of PaymentIntent/charge events in
+  the outcome journal. A succeeded PaymentIntent is recorded as *accepted*,
+  never *settled*. `receipt_from_payment_intent()` gives `guarded_dispatch` an
+  *accepted* receipt only when amount, currency, request id and test mode all
+  match. No Stripe SDK, API key or network call is involved.
 - A real payment provider adapter, verified human approval service, secure
   token issuance, multi-host storage and production reconciliation remain
   separate unbuilt release requirements. **Do not use this prototype with
