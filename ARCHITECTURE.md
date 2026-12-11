@@ -74,7 +74,8 @@ The fake approval is illustrative; it is **not proof of a human action**.
 - Can a malicious caller access `sign_approval`, signing keys, policy, or payment
   credentials in a real deployment? The library **cannot** solve this alone.
 - Is the backend actually the only route to provider calls?
-- Are daily budgets partitioned by user, account and policy? **Not in this library.**
+- Are daily budgets partitioned by user, account and policy? **Partly:** each ledger is
+  bound to one account and refuses others; partitioning by user or policy is not in this library.
 
 ## Explicit release gates (not yet met)
 

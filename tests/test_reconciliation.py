@@ -15,7 +15,8 @@ class OutcomeTests(unittest.TestCase):
         self.store = SQLiteReplayStore(self.path)
         self.assertTrue(self.store.reserve(
             "req-1", "nonce-1", "fake-payee", "2026-11-21",
-            Decimal("20"), Decimal("25"), 1795280000
+            Decimal("20"), Decimal("25"), 1795280000,
+            account_id="fake-source-a"
         )[0])
         self.journal = ProviderOutcomeJournal(self.path)
 
@@ -31,12 +32,14 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(self.journal.lookup("req-1")["status"], "refunded")
         self.assertFalse(self.store.reserve(
             "req-1", "nonce-1", "fake-payee", "2026-11-21",
-            Decimal("20"), Decimal("25"), 1795280000
+            Decimal("20"), Decimal("25"), 1795280000,
+            account_id="fake-source-a"
         )[0])
         # Refunds cannot grant an additional budget allowance automatically.
         self.assertFalse(self.store.reserve(
             "req-2", "nonce-2", "fake-payee", "2026-11-21",
-            Decimal("10"), Decimal("25"), 1795280000
+            Decimal("10"), Decimal("25"), 1795280000,
+            account_id="fake-source-a"
         )[0])
 
     def test_reject_then_settle_is_illegal(self):

@@ -58,13 +58,28 @@ class Decision:
 
 @dataclass
 class ReplayStore:
-    """In-memory demo only. Production needs a shared durable atomic store."""
+    """In-memory demo only. Production needs a shared durable atomic store.
+
+    A ledger serves exactly one payment account. It binds to the first
+    account that reserves against it (or to account_id if given here) and
+    refuses every other account, so one budget and replay history can never
+    be shared between accounts by mistake.
+    """
     used_ids: set = field(default_factory=set)
     spent: dict = field(default_factory=dict)
     lock: object = field(default_factory=threading.Lock, repr=False)
+    account_id: str = None
 
-    def reserve(self, request_id, nonce, payee_id, utc_day, amount, daily_cap, now):
+    def reserve(self, request_id, nonce, payee_id, utc_day, amount, daily_cap, now, *, account_id=None):
+        if not isinstance(account_id, str) or not account_id.strip() or len(account_id) > 256:
+            return False, "Ledger account scope required"
+        if not isinstance(daily_cap, Decimal) or daily_cap <= 0:
+            return False, "Daily spending cap not configured"
         with self.lock:
+            if self.account_id is None:
+                self.account_id = account_id
+            elif self.account_id != account_id:
+                return False, "Ledger belongs to a different account"
             if request_id in self.used_ids or (nonce is not None and ("nonce", nonce) in self.used_ids):
                 return False, "Replay or duplicate request"
             spent = sum((value for stamp, value in self.spent.items() if stamp > now - 86400), Decimal("0"))
@@ -172,6 +187,7 @@ def authorize(payee_id: str, amount_usd: str, policy: Policy,
     except (ValueError, OverflowError, OSError):
         return Decision(False, "Invalid timestamp")
     allowed, reason = replay_store.reserve(
-        request_id, nonce, payee_id, day, amount, policy.max_daily_usd, when
+        request_id, nonce, payee_id, day, amount, policy.max_daily_usd, when,
+        account_id=policy.account_id,
     )
     return Decision(allowed, reason)
