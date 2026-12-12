@@ -5,6 +5,10 @@ must retain sole custody of this database, serialize payment-provider actions
 with its own idempotency key, and reconcile settlement independently.
 """
 from contextlib import closing
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
 import secrets
 import sqlite3
 from decimal import Decimal
@@ -39,6 +43,39 @@ _EXPECTED_COLUMNS = {
                      ("payee_id", "TEXT", 1, 0), ("utc_day", "TEXT", 1, 0),
                      ("cents", "INTEGER", 1, 0), ("created_at", "INTEGER", 1, 0)],
 }
+# Optional tamper-evident audit chain (see SQLiteReplayStore audit_key). Each
+# row carries an HMAC over its own content and the previous row's MAC, under a
+# key only the payment backend holds. Editing, deleting, inserting or
+# reordering rows breaks the chain; rows cannot be forged without the key.
+_AUDIT_TABLE = """CREATE TABLE IF NOT EXISTS audit_chain (
+                seq INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL,
+                prev_mac TEXT NOT NULL,
+                mac TEXT NOT NULL
+            )"""
+_AUDIT_DOMAIN = b"agent-payment-guard/audit/v1|"
+_AUDIT_FIELDS = ("request_id", "nonce", "payee_id", "utc_day", "cents", "created_at")
+
+
+def _audit_canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _audit_mac(key: bytes, seq: int, kind: str, prev_mac: str, body: str) -> str:
+    message = _audit_canonical({"seq": seq, "kind": kind, "prev": prev_mac, "body": body})
+    return hmac.new(key, _AUDIT_DOMAIN + message.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    """Result of SQLiteReplayStore.verify_audit(). ok=False means do not trust the ledger."""
+    ok: bool
+    reason: str
+    head_seq: int = 0
+    head_mac: str = ""
+
+
 _PROBE_INSERT = ("INSERT INTO reservations(request_id, nonce, payee_id, utc_day, cents, created_at) "
                  "VALUES(?, ?, 'probe', 'probe', ?, 0)")
 
@@ -55,12 +92,15 @@ class SQLiteReplayStore:
     every reservation for any other account is refused, even after restarts.
     """
 
-    def __init__(self, path: str, account_id: str | None = None):
+    def __init__(self, path: str, account_id: str | None = None, *, audit_key: bytes | None = None):
         if not isinstance(path, str) or not path.strip() or path == ":memory:":
             raise ValueError("A durable SQLite file path is required")
         if account_id is not None and not self._valid_account(account_id):
             raise ValueError("Invalid account scope")
+        if audit_key is not None and (not isinstance(audit_key, bytes) or len(audit_key) < 32):
+            raise ValueError("Audit key must be at least 32 bytes")
         self.path = path
+        self._audit_key = audit_key
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -79,6 +119,145 @@ class SQLiteReplayStore:
                 conn.execute("COMMIT")
                 if bound != account_id:
                     raise ValueError("Ledger belongs to a different account")
+            if audit_key is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._audit_open(conn)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
+    # --- audit chain -----------------------------------------------------
+
+    @staticmethod
+    def _audit_rows(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_chain'").fetchone():
+            return None
+        return conn.execute("SELECT seq, kind, body, prev_mac, mac FROM audit_chain ORDER BY seq").fetchall()
+
+    def _audit_tail_ok(self, conn):
+        """(seq, mac) of the last row if its MAC verifies under this key, else None."""
+        row = conn.execute(
+            "SELECT seq, kind, body, prev_mac, mac FROM audit_chain ORDER BY seq DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        seq, kind, body, prev_mac, mac = row
+        if type(seq) is not int or not all(isinstance(v, str) for v in (kind, body, prev_mac, mac)):
+            return None
+        if not hmac.compare_digest(mac, _audit_mac(self._audit_key, seq, kind, prev_mac, body)):
+            return None
+        return seq, mac
+
+    def _audit_append(self, conn, kind: str, body: dict, tail):
+        seq, prev = tail if tail else (0, "")
+        text = _audit_canonical(body)
+        mac = _audit_mac(self._audit_key, seq + 1, kind, prev, text)
+        conn.execute("INSERT INTO audit_chain(seq, kind, body, prev_mac, mac) VALUES(?, ?, ?, ?, ?)",
+                     (seq + 1, kind, text, prev, mac))
+        return seq + 1, mac
+
+    @staticmethod
+    def _reservation_body(row, account_id):
+        body = dict(zip(_AUDIT_FIELDS, row))
+        body["account_id"] = account_id
+        return body
+
+    def _audit_open(self, conn):
+        """Within a write transaction: start the chain, or check its last row."""
+        conn.execute(_AUDIT_TABLE)
+        has_rows = conn.execute("SELECT 1 FROM audit_chain LIMIT 1").fetchone()
+        if has_rows:
+            if self._audit_tail_ok(conn) is None:
+                raise ValueError("Refusing ledger: audit chain does not verify with this key")
+            return
+        # A new chain adopts reservations already in the ledger, so every
+        # reservation row has exactly one audit entry from here on.
+        scope = conn.execute("SELECT account_id FROM ledger_scope WHERE singleton = 1").fetchone()
+        tail = self._audit_append(conn, "genesis", {"format": 1}, None)
+        rows = conn.execute("SELECT " + ", ".join(_AUDIT_FIELDS) + " FROM reservations ORDER BY created_at, request_id")
+        for row in rows.fetchall():
+            tail = self._audit_append(conn, "adopted", self._reservation_body(row, scope[0] if scope else None), tail)
+
+    def audit_head(self):
+        """(seq, mac) of the newest audit entry, to copy somewhere the ledger's
+        host cannot rewrite (another system, a log service, printed). Pass it
+        back to verify_audit(expected_head=...) to detect a rolled-back or
+        replaced ledger, which the chain alone cannot see. None if unavailable."""
+        if self._audit_key is None:
+            return None
+        try:
+            with closing(self._connect()) as conn:
+                return self._audit_tail_ok(conn)
+        except sqlite3.Error:
+            return None
+
+    def verify_audit(self, expected_head=None) -> AuditReport:
+        """Check the whole audit chain and that it matches the reservations table.
+
+        Detects edited, deleted, inserted or reordered audit rows, reservation
+        rows changed or removed after they were written, and reservations
+        written without an audit entry. Cannot detect the newest rows being cut
+        off together, or the whole file being replaced, unless expected_head
+        (a value from audit_head() kept elsewhere) is given. Fails closed.
+        """
+        if self._audit_key is None:
+            return AuditReport(False, "No audit key configured")
+        if expected_head is not None and not (
+                isinstance(expected_head, tuple) and len(expected_head) == 2
+                and type(expected_head[0]) is int and expected_head[0] > 0
+                and isinstance(expected_head[1], str)):
+            return AuditReport(False, "Invalid expected head")
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN")
+                try:
+                    return self._verify(conn, expected_head)
+                finally:
+                    conn.execute("ROLLBACK")
+        except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+            return AuditReport(False, "Audit chain unavailable or invalid")
+
+    def _verify(self, conn, expected_head):
+        rows = self._audit_rows(conn)
+        if not rows:
+            return AuditReport(False, "No audit chain in this ledger")
+        prev, audited, seen_head = "", {}, expected_head is None
+        for index, (seq, kind, body, prev_mac, mac) in enumerate(rows, start=1):
+            if seq != index:
+                return AuditReport(False, f"Audit entry missing or out of order at {index}")
+            if not all(isinstance(v, str) for v in (kind, body, prev_mac, mac)) or prev_mac != prev:
+                return AuditReport(False, f"Audit chain broken at entry {seq}")
+            if not hmac.compare_digest(mac, _audit_mac(self._audit_key, seq, kind, prev_mac, body)):
+                return AuditReport(False, f"Audit entry {seq} was altered or signed with another key")
+            if (seq == 1) != (kind == "genesis"):
+                return AuditReport(False, f"Unexpected audit entry kind at {seq}")
+            if kind in ("reserved", "adopted"):
+                fields = json.loads(body)
+                if fields["request_id"] in audited:
+                    return AuditReport(False, f"Request audited twice at entry {seq}")
+                audited[fields["request_id"]] = fields
+            elif kind != "genesis":
+                return AuditReport(False, f"Unknown audit entry kind at {seq}")
+            if expected_head is not None and seq == expected_head[0]:
+                if not hmac.compare_digest(mac, expected_head[1]):
+                    return AuditReport(False, "Audit chain differs from the saved head")
+                seen_head = True
+            prev = mac
+        if not seen_head:
+            return AuditReport(False, "Audit chain is shorter than the saved head (rolled back or replaced)")
+        scope = conn.execute("SELECT account_id FROM ledger_scope WHERE singleton = 1").fetchone()
+        ledger = {}
+        for row in conn.execute("SELECT " + ", ".join(_AUDIT_FIELDS) + " FROM reservations"):
+            ledger[row[0]] = self._reservation_body(row, scope[0] if scope else None)
+        for request_id, fields in ledger.items():
+            if request_id not in audited:
+                return AuditReport(False, "Reservation without an audit entry")
+            if audited[request_id] != fields:
+                return AuditReport(False, "Reservation differs from its audit entry")
+        if set(audited) - set(ledger):
+            return AuditReport(False, "Audited reservation missing from the ledger")
+        return AuditReport(True, "Audit chain verified", rows[-1][0], rows[-1][4])
 
     @staticmethod
     def _schema_problem(conn):
@@ -125,6 +304,12 @@ class SQLiteReplayStore:
         finally:
             conn.execute("ROLLBACK TO ledger_probe")
             conn.execute("RELEASE ledger_probe")
+
+    @staticmethod
+    def _audit_rows_exist(conn) -> bool:
+        return bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_chain'").fetchone()
+            and conn.execute("SELECT 1 FROM audit_chain LIMIT 1").fetchone())
 
     @staticmethod
     def _valid_account(account_id) -> bool:
@@ -174,6 +359,16 @@ class SQLiteReplayStore:
                 if self._bind(conn, account_id) != account_id:
                     conn.execute("ROLLBACK")
                     return False, "Ledger belongs to a different account"
+                tail = None
+                if self._audit_key is not None:
+                    tail = self._audit_tail_ok(conn) if self._audit_rows_exist(conn) else None
+                    if tail is None:
+                        conn.execute("ROLLBACK")
+                        return False, "Audit chain failed integrity check"
+                elif self._audit_rows_exist(conn):
+                    # A worker without the key must not add unaudited rows.
+                    conn.execute("ROLLBACK")
+                    return False, "Ledger requires its audit key"
                 duplicate = conn.execute(
                     "SELECT 1 FROM reservations WHERE request_id = ? OR (nonce IS NOT NULL AND nonce = ?) LIMIT 1",
                     (request_id, nonce),
@@ -192,6 +387,9 @@ class SQLiteReplayStore:
                     "INSERT INTO reservations(request_id, nonce, payee_id, utc_day, cents, created_at) VALUES(?, ?, ?, ?, ?, ?)",
                     (request_id, nonce, payee_id, utc_day, cents, now),
                 )
+                if self._audit_key is not None:
+                    self._audit_append(conn, "reserved", self._reservation_body(
+                        (request_id, nonce, payee_id, utc_day, cents, now), account_id), tail)
                 conn.execute("COMMIT")
                 return True, "Policy reservation passed; backend must enforce payment outcome"
         except (sqlite3.Error, ValueError, TypeError, OverflowError):

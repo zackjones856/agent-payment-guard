@@ -94,8 +94,23 @@ or independent external penetration test.
   token that is expired or expires more than 5 minutes ahead of its clock.
 - **No secret lifecycle**. Add KMS/HSM-backed key custody, key rotation and
   revocation, environment separation, incident response and recovery procedures.
-- **No immutable audit trail**. A privileged backend operator with database
-  access can alter ledger entries. Add append-only audit logs and alerting.
+- **Audit trail is tamper-evident, not immutable**. With
+  `SQLiteReplayStore(path, account_id, audit_key=...)` every reservation also
+  writes an audit row in the same transaction, chained by HMAC-SHA256 over its
+  content and the previous row's MAC under a key only the backend holds
+  (domain-separated from approval signing; use a different key anyway).
+  `verify_audit()` reports edited, deleted, inserted or reordered audit rows,
+  reservation rows changed or removed after they were written, and rows added
+  without an audit entry. Reservations stop when the newest audit row fails
+  its MAC, and a worker opened without the key cannot add rows to an audited
+  ledger. Turning it on adopts existing reservations under a genesis entry.
+  Limits: someone with file access can still delete the newest rows together,
+  or replace the whole file, and the chain alone stays consistent. Copy
+  `audit_head()` somewhere the ledger host cannot rewrite after each
+  reservation and pass it to `verify_audit(expected_head=...)` to catch that.
+  Anyone holding the audit key can rewrite the whole chain, so it needs the
+  same custody as the approval key. Nothing alerts on a failed check yet;
+  call `verify_audit()` on a schedule and treat a failure as an incident.
 - **No identity/legal/compliance work**. Add secure authentication, payment
   provider integration, data privacy controls, PCI/financial compliance review,
   and independent security assessment before real-money use.
