@@ -82,7 +82,7 @@ ledger = SQLiteReplayStore("/private/path/agent-payment-ledger.sqlite3")
 A successful decision permanently reserves its amount against that UTC day's
 budget in the prototype. It cannot be reversed by an untrusted caller.
 The backend must separately manage payment-provider idempotency, settlement,
-refunds, expired authorizations, and immutable audit logs.
+refunds, expired authorizations, and off-host copies of the audit head (see SECURITY.md: the optional `audit_key` chain is tamper-evident, not immutable).
 
 ## Reference provider boundary (simulation only)
 
