@@ -80,6 +80,18 @@ or independent external penetration test.
   `SQLiteReplayStore`) and refuses every other account, including after a
   restart. It cannot detect a ledger file that was deleted or swapped for an
   empty one, and it does not partition by policy within one account.
+- **Ledger integrity is checked, not guaranteed**. On open and inside every
+  reservation's write transaction, `SQLiteReplayStore` refuses a database
+  that holds any trigger, lacks the expected columns, or whose constraints
+  don't actually stop a duplicate request ID, a duplicate nonce, a zero or
+  negative amount, or a second account row (checked with probe rows inside a
+  savepoint that is always rolled back). A ledger made by an older build
+  without those constraints is refused rather than silently trusted. This
+  catches a weakened schema; it does not stop someone with write access from
+  deleting or editing rows, which still needs the audit trail below.
+- **Approvals live at most 5 minutes**. `sign_approval` refuses an expiry
+  that is not within 5 minutes of signing, and `authorize` still refuses any
+  token that is expired or expires more than 5 minutes ahead of its clock.
 - **No secret lifecycle**. Add KMS/HSM-backed key custody, key rotation and
   revocation, environment separation, incident response and recovery procedures.
 - **No immutable audit trail**. A privileged backend operator with database

@@ -93,6 +93,7 @@ class ReplayStore:
 
 
 _MAC_DOMAIN = b"agent-payment-guard/approval/v2|"
+APPROVAL_MAX_LIFETIME_SECONDS = 300
 
 
 def _canonical(obj):
@@ -109,6 +110,12 @@ def sign_approval(payee_id, amount_usd, request_id, nonce, expires_at, secret, *
         raise ValueError("Invalid approval fields")
     if type(expires_at) is not int or expires_at <= 0:
         raise ValueError("Invalid expiration")
+    # authorize() only honours a token in the 5 minutes before it expires, so
+    # a longer expiry would not be refused: it would lie dormant and become
+    # spendable later, far from the consent it records. Refuse it here.
+    now = int(time.time())
+    if not now < expires_at <= now + APPROVAL_MAX_LIFETIME_SECONDS:
+        raise ValueError("Approval must expire within 5 minutes of signing")
     payload = {"account_id": account_id, "payee_id": payee_id, "amount_usd": format(amount, ".2f"),
                "currency": "USD", "request_id": request_id,
                "nonce": nonce, "expires_at": expires_at}
@@ -133,7 +140,7 @@ def _approved_nonce(token, secret, payee_id, amount, request_id, now, account_id
         if set(payload) != {"account_id", "payee_id", "amount_usd", "currency", "request_id", "nonce", "expires_at"}:
             return None
         expiry = payload["expires_at"]
-        if (type(expiry) is not int or not now < expiry <= now + 300
+        if (type(expiry) is not int or not now < expiry <= now + APPROVAL_MAX_LIFETIME_SECONDS
                 or payload["account_id"] != account_id
                 or payload["payee_id"] != payee_id
                 or payload["amount_usd"] != format(amount, ".2f")

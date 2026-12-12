@@ -5,8 +5,42 @@ must retain sole custody of this database, serialize payment-provider actions
 with its own idempotency key, and reconcile settlement independently.
 """
 from contextlib import closing
+import secrets
 import sqlite3
 from decimal import Decimal
+
+
+# The ledger's safety rests on these constraints: PRIMARY KEY and UNIQUE stop
+# replays, CHECK(cents > 0) stops a negative row from shrinking the rolling
+# total, and the singleton row pins one payment account. CREATE ... IF NOT
+# EXISTS keeps whatever table is already there, so an existing file is checked
+# against these constraints before it is trusted (see _schema_problem).
+_SCOPE_TABLE = """CREATE TABLE IF NOT EXISTS ledger_scope (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                account_id TEXT NOT NULL
+            )"""
+_RESERVATIONS_TABLE = """CREATE TABLE IF NOT EXISTS reservations (
+                request_id TEXT PRIMARY KEY,
+                nonce TEXT UNIQUE,
+                payee_id TEXT NOT NULL,
+                utc_day TEXT NOT NULL,
+                cents INTEGER NOT NULL CHECK(cents > 0),
+                created_at INTEGER NOT NULL
+            )"""
+_CREATED_INDEX = "CREATE INDEX IF NOT EXISTS reservations_created ON reservations(created_at)"
+_SCHEMA = (_SCOPE_TABLE, _RESERVATIONS_TABLE, _CREATED_INDEX)
+
+
+# (name, declared type, NOT NULL, primary-key position) per column, as
+# PRAGMA table_info reports them.
+_EXPECTED_COLUMNS = {
+    "ledger_scope": [("singleton", "INTEGER", 0, 1), ("account_id", "TEXT", 1, 0)],
+    "reservations": [("request_id", "TEXT", 0, 1), ("nonce", "TEXT", 0, 0),
+                     ("payee_id", "TEXT", 1, 0), ("utc_day", "TEXT", 1, 0),
+                     ("cents", "INTEGER", 1, 0), ("created_at", "INTEGER", 1, 0)],
+}
+_PROBE_INSERT = ("INSERT INTO reservations(request_id, nonce, payee_id, utc_day, cents, created_at) "
+                 "VALUES(?, ?, 'probe', 'probe', ?, 0)")
 
 
 class SQLiteReplayStore:
@@ -28,25 +62,69 @@ class SQLiteReplayStore:
             raise ValueError("Invalid account scope")
         self.path = path
         with closing(self._connect()) as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS ledger_scope (
-                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-                account_id TEXT NOT NULL
-            )""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS reservations (
-                request_id TEXT PRIMARY KEY,
-                nonce TEXT UNIQUE,
-                payee_id TEXT NOT NULL,
-                utc_day TEXT NOT NULL,
-                cents INTEGER NOT NULL CHECK(cents > 0),
-                created_at INTEGER NOT NULL
-            )""")
-            conn.execute("CREATE INDEX IF NOT EXISTS reservations_created ON reservations(created_at)")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in _SCHEMA:
+                    conn.execute(statement)
+                problem = self._schema_problem(conn)
+                if problem:
+                    raise ValueError(f"Refusing ledger: {problem}")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
             if account_id is not None:
                 conn.execute("BEGIN IMMEDIATE")
                 bound = self._bind(conn, account_id)
                 conn.execute("COMMIT")
                 if bound != account_id:
                     raise ValueError("Ledger belongs to a different account")
+
+    @staticmethod
+    def _schema_problem(conn):
+        """Return why this database can't be trusted as a ledger, or None.
+
+        Call inside an open write transaction. A ledger made by hand, by an
+        older build without these constraints, or altered afterwards could let
+        a replay or an over-cap payment through while every query still
+        succeeds. So: no triggers anywhere (one could quietly delete or
+        rewrite reservations after each insert), the expected columns, and
+        then the constraints themselves are exercised with probe rows inside a
+        savepoint that is always rolled back. Checking behaviour rather than
+        the stored CREATE text accepts any formatting of the same schema and
+        catches look-alikes such as a column typed "TEXTUNIQUE".
+        """
+        triggers = sorted(r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"))
+        if triggers:
+            return "unexpected trigger(s) " + ", ".join(triggers)
+        for table, expected in _EXPECTED_COLUMNS.items():
+            columns = [(name, str(kind).upper(), notnull, pk) for _, name, kind, notnull, _, pk
+                       in conn.execute(f"PRAGMA table_info({table})")]
+            if columns != expected:
+                return f"table {table} does not have the required columns"
+        tag = "probe-" + secrets.token_hex(16)
+        must_fail = (
+            # (why it must be refused, statement, parameters)
+            ("duplicate request_id", _PROBE_INSERT, (tag, tag + "-n2", 1)),
+            ("duplicate nonce", _PROBE_INSERT, (tag + "-r2", tag, 1)),
+            ("zero cents", _PROBE_INSERT, (tag + "-r3", tag + "-n3", 0)),
+            ("negative cents", _PROBE_INSERT, (tag + "-r4", tag + "-n4", -1)),
+            ("second scope row", "INSERT INTO ledger_scope(singleton, account_id) VALUES(2, ?)", (tag,)),
+        )
+        conn.execute("SAVEPOINT ledger_probe")
+        try:
+            conn.execute(_PROBE_INSERT, (tag, tag, 1))
+            for why, statement, params in must_fail:
+                try:
+                    conn.execute(statement, params)
+                except sqlite3.IntegrityError:
+                    continue
+                return f"ledger accepted a {why}"
+            return None
+        finally:
+            conn.execute("ROLLBACK TO ledger_probe")
+            conn.execute("RELEASE ledger_probe")
 
     @staticmethod
     def _valid_account(account_id) -> bool:
@@ -89,6 +167,10 @@ class SQLiteReplayStore:
             cap_cents = self._cents(daily_cap)
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                problem = self._schema_problem(conn)
+                if problem:
+                    conn.execute("ROLLBACK")
+                    return False, "Reservation ledger failed integrity check"
                 if self._bind(conn, account_id) != account_id:
                     conn.execute("ROLLBACK")
                     return False, "Ledger belongs to a different account"
