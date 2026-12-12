@@ -85,8 +85,23 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.check(payee="other", policy=p, token=token).allowed)
 
     def test_expired_or_too_long_lived_denied(self):
-        self.assertFalse(self.check(expires_at=NOW).allowed)
-        self.assertFalse(self.check(expires_at=NOW+301).allowed)
+        # The signer refuses both outright...
+        for expires_at in (NOW, NOW - 1, NOW + 301, NOW + 86400):
+            with self.subTest(expires_at=expires_at), self.assertRaises(ValueError):
+                sign_approval(PAYEE, "10.00", "req1", "nonce1", expires_at, SECRET,
+                              account_id="fake-source-a")
+        # ...and authorize() still refuses such tokens from any other signer:
+        # one signed earlier that has now expired, and one whose expiry is
+        # more than 5 minutes ahead of the checking clock.
+        with patch("Payment_guard.time.time", return_value=NOW - 200):
+            expired = sign_approval(PAYEE, "10.00", "req1", "nonce1", NOW, SECRET,
+                                    account_id="fake-source-a")
+        with patch("Payment_guard.time.time", return_value=NOW + 1):
+            ahead = sign_approval(PAYEE, "10.00", "req1", "nonce1", NOW + 301, SECRET,
+                                  account_id="fake-source-a")
+        self.assertFalse(self.check(token=expired).allowed)
+        self.assertFalse(self.check(token=ahead).allowed)
+        self.assertTrue(self.check(expires_at=NOW + 300).allowed)
 
     def test_daily_limit(self):
         self.assertTrue(self.check(amount="50").allowed)
