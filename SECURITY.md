@@ -111,6 +111,24 @@ or independent external penetration test.
   Anyone holding the audit key can rewrite the whole chain, so it needs the
   same custody as the approval key. Nothing alerts on a failed check yet;
   call `verify_audit()` on a schedule and treat a failure as an incident.
+- **Emergency brake stops new reservations, not money already moving**.
+  `store.engage_brake(reason, now)` sets a flag in the ledger file, so every
+  worker refuses all new reservations, across restarts, until
+  `store.release_brake(token, secret, reason, now)` gets a token from
+  `sign_brake_release(account_id, generation, expires_at, secret, now=...)`.
+  Engaging needs no key (anyone with the store, including the agent's own
+  process, may stop payments). A release token lasts at most 5 minutes and
+  names the account and the engagement (`generation`), so an old token cannot
+  lift a later brake. Keep its secret with the backend, separate from the
+  approval and audit keys. A missing brake row keeps payments stopped, even
+  after reopening. With an audit key, every brake change is an audit entry,
+  and a brake row edited in the file to "released" is refused at reserve time
+  and reported by `verify_audit()`. Limits: without an audit key, someone with
+  write access to the file can clear the flag. The brake cannot cancel a
+  payment the provider already accepted. It covers one ledger (one account),
+  and the in-memory demo `ReplayStore` has no brake. A brake engaged by a
+  worker without the audit key works at once, but `verify_audit()` reports it
+  as an unaudited change until the keyed backend releases or re-engages it.
 - **No identity/legal/compliance work**. Add secure authentication, payment
   provider integration, data privacy controls, PCI/financial compliance review,
   and independent security assessment before real-money use.
